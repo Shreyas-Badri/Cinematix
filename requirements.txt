@@ -1,0 +1,21 @@
+# Cinematix (Pipeline v4.0)
+
+Automated documentary rough-cut generator with CLI, PyQt6 Desktop GUI, and FastAPI Web UI.
+
+# Core pipeline
+openai-whisper>=20231117
+requests>=2.31.0
+python-dotenv>=1.0.0
+yake>=0.4.8
+
+# Desktop GUI (PyQt6)
+PyQt6>=6.6.0
+
+# Web GUI (FastAPI + Uvicorn)
+fastapi>=0.115.0
+uvicorn>=0.30.0
+python-multipart>=0.0.9
+
+# PyTorch — install with the CUDA build matching your GPU if using --gpu:
+#   CUDA 12.x: pip install torch --index-url https://download.pytorch.org/whl/cu121
+#   CPU only:  pip install torch

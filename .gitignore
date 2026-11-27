@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Secrets & local config
+.env
+
+# Local user data, sample media & generated outputs
+vo.wav
+script.txt
+*.mp3
+*.m4a
+*.wav
+*.flac
+*.mp4
+output/
+results/
+gui/projects.json
+gui/*.corrupt.*.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

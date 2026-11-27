@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Cinematix — Pipeline v4.0</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true"></div>
+
+  <!-- Projects Navigation Drawer (Modal Top-Layer with Scroll-Snap) -->
+  <dialog class="Drawer" id="projects-drawer" aria-labelledby="drawer-title">
+    <div class="Drawer-scroller">
+      <nav class="Drawer-sheet" aria-label="Projects">
+        <header class="drawer-header">
+          <h2 id="drawer-title">Projects</h2>
+          <button type="button" class="icon-btn" id="drawer-close" aria-label="Close projects drawer" autofocus>✕</button>
+        </header>
+        <div class="drawer-body" id="projects-list">
+          <p class="muted italic">Loading projects…</p>
+        </div>
+      </nav>
+    </div>
+  </dialog>
+
+  <!-- Settings Modal Dialog -->
+  <dialog class="modal-dialog" id="settings-dialog" closedby="any" aria-labelledby="settings-title">
+    <form id="settings-form" class="modal-card">
+      <header class="modal-header">
+        <h1 id="settings-title">Settings</h1>
+        <button type="button" class="icon-btn" id="settings-close" aria-label="Close settings">✕</button>
+      </header>
+      <p class="modal-sub">Stored locally in <code>.env</code>. Leave an API key blank to keep the existing key.</p>
+
+      <div class="form-grid">
+        <label class="field">
+          <span>Pexels API Key <small id="pexels-badge" class="badge"></small></span>
+          <input type="password" id="set-pexels" autocomplete="off" placeholder="Enter new Pexels key…">
+        </label>
+        <label class="field">
+          <span>Pixabay API Key <small id="pixabay-badge" class="badge"></small></span>
+          <input type="password" id="set-pixabay" autocomplete="off" placeholder="Enter new Pixabay key…">
+        </label>
+        <label class="field">
+          <span>Ollama Host</span>
+          <input type="url" id="set-ollama" placeholder="http://localhost:11434">
+        </label>
+        <label class="field">
+          <span>Director Model</span>
+          <input type="text" id="set-director" placeholder="qwen2.5:14b">
+        </label>
+        <label class="field">
+          <span>Vision Model</span>
+          <input type="text" id="set-vision" placeholder="llava">
+        </label>
+      </div>
+
+      <p class="status-msg" id="settings-status" role="status" aria-live="polite"></p>
+
+      <footer class="modal-footer">
+        <button type="button" class="btn btn-ghost" id="settings-cancel" autofocus>Cancel</button>
+        <button type="submit" class="btn btn-primary">Save Settings</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <main class="shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="btn btn-surface" id="drawer-open" aria-expanded="false" aria-controls="projects-drawer">
+          ☰ Projects
+        </button>
+        <div class="brand">
+          <span class="brand-name">Cinematix</span>
+          <span class="brand-ver">Pipeline v4.0</span>
+        </div>
+      </div>
+
+      <div class="health-pills" id="health-pills" aria-label="System readiness">
+        <span class="pill" id="pill-ffmpeg">FFmpeg</span>
+        <span class="pill" id="pill-ollama">Ollama</span>
+        <span class="pill" id="pill-keys">Stock API</span>
+      </div>
+
+      <div class="topbar-right">
+        <button type="button" class="btn btn-surface" id="open-settings-btn">⚙ Settings</button>
+      </div>
+    </header>
+
+    <!-- VIEW 1: COMPOSE -->
+    <section id="view-compose" class="view active">
+      <p class="subtitle">Drop your script &amp; voiceover — Cinematix transcribes, directs, scores, and assembles your rough cut.</p>
+
+      <form id="compose-form" class="compose-form">
+        <div class="drop-grid">
+          <div class="drop-zone" id="script-drop" tabindex="0" role="button" aria-label="Select or drop script text file">
+            <input type="file" id="script-input" accept=".txt" hidden>
+            <div class="dz-icon">📄</div>
+            <div class="dz-title">Script (.txt)</div>
+            <div class="dz-sub">Drag &amp; drop or click to browse (recommended)</div>
+            <div class="dz-file" id="script-file-label">No file selected</div>
+            <button type="button" class="btn btn-primary btn-sm" id="script-browse">Browse…</button>
+          </div>
+
+          <div class="drop-zone" id="audio-drop" tabindex="0" role="button" aria-label="Select or drop voiceover audio file">
+            <input type="file" id="audio-input" accept=".mp3,.m4a,.wav,.flac,.ogg" hidden>
+            <div class="dz-icon">🎙</div>
+            <div class="dz-title">Voiceover Audio</div>
+            <div class="dz-sub">Drag &amp; drop or click to browse (.mp3 .m4a .wav .flac)</div>
+            <div class="dz-file" id="audio-file-label">No file selected</div>
+            <button type="button" class="btn btn-primary btn-sm" id="audio-browse">Browse…</button>
+          </div>
+        </div>
+
+        <div class="meta-row">
+          <label class="inline-field">
+            <span>Project name</span>
+            <input type="text" id="project-name" placeholder="My_Documentary">
+          </label>
+        </div>
+
+        <details class="advanced-box">
+          <summary>⚙ Advanced options</summary>
+          <div class="advanced-content">
+            <div class="adv-group">
+              <span class="adv-label">Whisper model:</span>
+              <label><input type="radio" name="whisper_model" value="tiny"><span>tiny</span></label>
+              <label><input type="radio" name="whisper_model" value="base" checked><span>base</span></label>
+              <label><input type="radio" name="whisper_model" value="small"><span>small</span></label>
+              <label><input type="radio" name="whisper_model" value="medium"><span>medium</span></label>
+              <label><input type="radio" name="whisper_model" value="large"><span>large</span></label>
+            </div>
+            <div class="adv-group">
+              <label class="inline-select">
+                <span class="adv-label">Language:</span>
+                <select id="lang-select">
+                  <option value="en" selected>English (en)</option>
+                  <option value="auto">Auto-detect</option>
+                  <option value="hi">Hindi (hi)</option>
+                  <option value="es">Spanish (es)</option>
+                  <option value="fr">French (fr)</option>
+                  <option value="de">German (de)</option>
+                </select>
+              </label>
+            </div>
+            <div class="adv-group">
+              <label><input type="checkbox" id="opt-gpu" checked><span>GPU (CUDA)</span></label>
+              <label><input type="checkbox" id="opt-vision" checked><span>Vision scoring (LLaVA)</span></label>
+              <label><input type="checkbox" id="opt-split" checked><span>Auto-split long segments</span></label>
+              <label><input type="checkbox" id="opt-yake"><span>Allow YAKE fallback</span></label>
+            </div>
+          </div>
+        </details>
+
+        <div class="compose-actions">
+          <button type="submit" class="btn btn-compose" id="compose-btn" disabled>
+            ⚡ Drop an audio file first
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <!-- VIEW 2: RUNNING -->
+    <section id="view-running" class="view" hidden>
+      <div class="running-card">
+        <div class="step-track" id="step-track" aria-label="Pipeline steps">
+          <div class="step-item active" data-step="transcribe"><span>🎙</span><small>Transcribe</small></div>
+          <div class="step-item" data-step="director"><span>🎬</span><small>Director</small></div>
+          <div class="step-item" data-step="footage"><span>🔍</span><small>Footage</small></div>
+          <div class="step-item" data-step="assemble"><span>✂</span><small>Assemble</small></div>
+          <div class="step-item" data-step="edl"><span>📋</span><small>EDL</small></div>
+          <div class="step-item" data-step="manifest"><span>💾</span><small>Manifest</small></div>
+          <div class="step-item" data-step="done"><span>✅</span><small>Done</small></div>
+        </div>
+
+        <div class="progress-meta">
+          <span id="run-status" role="status" aria-live="polite">Initialising…</span>
+          <span id="run-segment" class="muted"></span>
+        </div>
+
+        <progress id="seg-progress" max="100" aria-label="Pipeline progress"></progress>
+
+        <div class="log-panel">
+          <div class="log-header">Live Log</div>
+          <pre id="live-log" class="log-output"></pre>
+        </div>
+
+        <div class="running-actions">
+          <button type="button" class="btn btn-danger" id="cancel-btn">✕ Cancel</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 3: DONE / PROJECT PREVIEW -->
+    <section id="view-done" class="view" hidden>
+      <div class="done-header">
+        <div>
+          <h1 id="done-title">Pipeline Complete!</h1>
+          <p id="done-summary" class="muted"></p>
+        </div>
+        <div class="done-actions">
+          <a class="btn btn-primary" id="dl-video" href="#" download>⬇ rough_cut.mp4</a>
+          <a class="btn btn-surface" id="dl-edl" href="#" download>📋 timeline.edl</a>
+          <a class="btn btn-surface" id="dl-manifest" href="#" download>💾 segments.json</a>
+          <button type="button" class="btn btn-accent2" id="new-project-btn">⚡ New Project</button>
+        </div>
+      </div>
+
+      <div class="preview-grid">
+        <div class="video-wrap">
+          <video id="preview-video" controls preload="metadata"></video>
+        </div>
+        <div class="segments-wrap">
+          <h2>Shot Breakdown</h2>
+          <div id="segments-list" class="segments-list"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

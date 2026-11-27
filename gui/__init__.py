@@ -1,0 +1,1 @@
+"""Cinematix desktop GUI package."""
