@@ -1,14 +1,14 @@
 # Cinematix
 
-**Cinematix** turns a voiceover recording and an optional script into a synced documentary rough cut (`rough_cut.mp4`), an NLE-ready edit decision list (`timeline.edl` for Premiere Pro / DaVinci Resolve), and a structured shot manifest (`segments.json`).
+**Cinematix** turns a voiceover recording (or a standalone `.txt` script) into a synced documentary rough cut (`rough_cut.mp4`), an NLE-ready edit decision list (`timeline.edl` for Premiere Pro / DaVinci Resolve), and a structured shot manifest (`segments.json`).
 
 ## How It Works
 
-1. **Transcribe (Whisper)** — Analyzes the voiceover audio waveform locally to produce millisecond-accurate segment and word-level timestamps.
+1. **Transcribe (Whisper) or Segment Script** — Analyzes the voiceover audio waveform locally for millisecond-accurate timestamps, or in `.txt`-only mode splits the script into clauses and estimates shot durations from reading pace (`--wpm`, default `150`).
 2. **Direct (Ollama LLM)** — Reads the full script for global context and generates 3 ranked visual search queries, a shot note, and optional word-level split points for long segments. *(Explicit `--yake-fallback` flag available if Ollama is unavailable.)*
 3. **Search & Download** — Queries Pexels, Pixabay, and Coverr for landscape HD clips, caching downloads by URL hash and avoiding clip repetition across segments.
 4. **Score (LLaVA via Ollama)** — Extracts keyframes and scores visual relevance (`0–10`) against each segment's narration and shot note *(optional via `--no-vision`)*.
-5. **Trim, Normalize & Assemble (FFmpeg)** — Loops or trims clips to exact Whisper durations, normalizes resolution/FPS/pixel format (`1920x1080`, `24fps`, `yuv420p`), generates black placeholders where no suitable footage was found, and muxes the original voiceover.
+5. **Trim, Normalize & Assemble (FFmpeg)** — Loops or trims clips to exact segment durations, normalizes resolution/FPS/pixel format (`1920x1080`, `24fps`, `yuv420p`), generates black placeholders where no suitable footage was found, and muxes the voiceover when audio is provided (or writes a silent video in `.txt`-only mode).
 6. **Export EDL & Manifest** — Produces `timeline.edl` and `segments.json`.
 
 ---
@@ -89,6 +89,10 @@ python pipeline_v4.0.py voiceover.wav --script script.txt --no-vision
 
 # CPU transcription + YAKE keyword fallback (no GPU / no Ollama required)
 python pipeline_v4.0.py voiceover.wav --no-gpu --no-vision --yake-fallback
+
+# Text-only silent video (no audio / Whisper required; timed at 150 WPM by default)
+python pipeline_v4.0.py --script script.txt --text-only
+python pipeline_v4.0.py script.txt --wpm 140 --min-segment 4.0
 
 # Custom output directory, Whisper model, and language
 python pipeline_v4.0.py voiceover.mp3 --script script.txt --model small --language auto --output ./my_doc

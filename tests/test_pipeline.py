@@ -131,6 +131,169 @@ class PipelineUnitTests(unittest.TestCase):
         with self.assertRaises(self.mod.PipelineCancelledError):
             self.mod._check_cancelled(cancel)
 
+    def test_run_subprocess_handles_large_stderr_without_deadlock(self):
+        res = self.mod._run_subprocess(
+            [sys.executable, "-c", "import sys; sys.stderr.write('X' * 20000); sys.stdout.write('OK')"],
+            timeout=5.0,
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res.stdout, "OK")
+        self.assertEqual(len(res.stderr), 20000)
+
+    def test_script_to_segments_reading_pace_and_merging(self):
+        script = (
+            'Dr. Rao visited the U.S. lab in version 4.0. '
+            '“Life never stops.” He watched the busy train station. '
+            'Short beat. Another short beat.'
+        )
+        segs = self.mod.script_to_segments(script, wpm=150.0, min_sec=3.5, log=lambda *_: None)
+        self.assertGreaterEqual(len(segs), 2)
+        # Abbreviations and decimals should not split mid-sentence
+        self.assertIn("Dr. Rao visited the U.S. lab in version 4.0.", segs[0]["text"])
+        # Contiguous timestamps and minimum duration respected
+        cursor = 0.0
+        for seg in segs:
+            self.assertEqual(seg["start"], round(cursor, 3))
+            self.assertGreaterEqual(seg["duration"], 3.5)
+            self.assertEqual(seg["end"], round(seg["start"] + seg["duration"], 3))
+            self.assertTrue(seg["words"])
+            self.assertEqual(seg["words"][0]["start"], seg["start"])
+            self.assertEqual(seg["words"][-1]["end"], seg["end"])
+            cursor = seg["end"]
+
+    def test_script_to_segments_splits_long_unpunctuated_text_and_clamps_short_single(self):
+        single = self.mod.script_to_segments("A bright sunrise.", wpm=150.0, min_sec=3.5, log=lambda *_: None)
+        self.assertEqual(len(single), 1)
+        self.assertEqual(single[0]["duration"], 3.5)
+
+        long_line = " ".join(f"word{i}" for i in range(60))
+        long_segs = self.mod.script_to_segments(long_line, wpm=150.0, min_sec=3.5, log=lambda *_: None)
+        self.assertGreaterEqual(len(long_segs), 3)
+        for seg in long_segs:
+            self.assertLessEqual(len(seg["words"]), self.mod.MAX_SCRIPT_WORDS_PER_CHUNK)
+
+    def test_run_pipeline_text_only_without_audio_skips_whisper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            script = tmp_path / "script.txt"
+            script.write_text(
+                "A sleek train speeds across the viaduct at dawn. "
+                "Commuters crowd the bright station concourse.",
+                encoding="utf-8",
+            )
+            out_dir = tmp_path / "out"
+
+            def fake_placeholder(dest, duration, **kwargs):
+                dest.write_bytes(b"fake-clip")
+
+            def fake_assemble(audio_path, clips, out, output_dir, cancel_event=None):
+                self.assertIsNone(audio_path)
+                self.assertTrue(clips)
+                out.write_bytes(b"fake-mp4")
+
+            with (
+                mock.patch.object(self.mod, "reload_config"),
+                mock.patch.object(self.mod.shutil, "which", return_value="/usr/bin/ffmpeg"),
+                mock.patch.object(self.mod, "_query_ollama_tags", return_value=(True, ["qwen2.5:14b"], None)),
+                mock.patch.object(self.mod, "transcribe_audio") as mock_whisper,
+                mock.patch.object(
+                    self.mod,
+                    "run_director",
+                    side_effect=lambda full_script, segs, **kw: [
+                        {**s, "queries": ["train viaduct", "station crowd", "railway"], "visual_note": "wide shot", "source": "director"}
+                        for s in segs
+                    ],
+                ),
+                mock.patch.object(self.mod, "gather_candidates", return_value=[]),
+                mock.patch.object(self.mod, "black_placeholder", side_effect=fake_placeholder),
+                mock.patch.object(self.mod, "assemble_video", side_effect=fake_assemble),
+            ):
+                self.mod.PEXELS_API_KEY = "dummy"
+                result = self.mod.run_pipeline(
+                    script_path=str(script),
+                    use_gpu=True,
+                    use_vision=False,
+                    output_dir=str(out_dir),
+                    wpm=150.0,
+                    min_segment_sec=3.5,
+                )
+
+            mock_whisper.assert_not_called()
+            self.assertEqual(result["mode"], "text_only")
+            self.assertTrue((out_dir / "rough_cut.mp4").exists())
+            self.assertTrue((out_dir / "timeline.edl").exists())
+            self.assertTrue((out_dir / "segments.json").exists())
+
+    def test_run_pipeline_text_only_validation_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_script = Path(tmp) / "empty.txt"
+            empty_script.write_text("   \n\t  ", encoding="utf-8")
+            with (
+                mock.patch.object(self.mod, "reload_config"),
+                mock.patch.object(self.mod.shutil, "which", return_value="/usr/bin/ffmpeg"),
+            ):
+                self.mod.PEXELS_API_KEY = "dummy"
+                with self.assertRaises(self.mod.ConfigurationError):
+                    self.mod.run_pipeline(use_vision=False, allow_yake_fallback=True)
+                with self.assertRaises(self.mod.ConfigurationError):
+                    self.mod.run_pipeline(
+                        script_path=str(empty_script),
+                        use_vision=False,
+                        allow_yake_fallback=True,
+                    )
+                with self.assertRaises(self.mod.ConfigurationError):
+                    self.mod.run_pipeline(
+                        script_path=str(empty_script),
+                        wpm=0,
+                        use_vision=False,
+                        allow_yake_fallback=True,
+                    )
+
+    def test_assemble_video_silent_with_real_ffmpeg(self):
+        if not self.mod.shutil.which("ffmpeg") or not self.mod.shutil.which("ffprobe"):
+            self.skipTest("ffmpeg/ffprobe not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            c1 = tmp_path / "c1.mp4"
+            c2 = tmp_path / "c2.mp4"
+            out = tmp_path / "rough_cut.mp4"
+            self.mod.black_placeholder(c1, duration=1.0, width=320, height=180, fps=24)
+            self.mod.black_placeholder(c2, duration=1.0, width=320, height=180, fps=24)
+            self.mod.assemble_video(None, [c1, c2], out, output_dir=tmp_path)
+            self.assertTrue(out.exists())
+            dur = self.mod.probe_video_duration(out)
+            self.assertGreater(dur, 1.5)
+            probe = self.mod._run_subprocess([
+                "ffprobe", "-v", "error", "-show_entries", "stream=codec_type",
+                "-of", "json", str(out),
+            ])
+            streams = json.loads(probe.stdout).get("streams", [])
+            self.assertEqual([s["codec_type"] for s in streams], ["video"])
+
+    def test_cli_argument_resolution_for_text_only_and_audio_modes(self):
+        parser = self.mod.build_arg_parser()
+
+        args_script_flag = parser.parse_args(["--script", "story.txt"])
+        self.assertEqual(self.mod._resolve_cli_inputs(args_script_flag, parser), (None, "story.txt"))
+
+        args_pos_txt = parser.parse_args(["story.txt"])
+        self.assertEqual(self.mod._resolve_cli_inputs(args_pos_txt, parser), (None, "story.txt"))
+
+        args_text_only = parser.parse_args(["--text-only", "--script", "story.txt", "--wpm", "130"])
+        self.assertEqual(self.mod._resolve_cli_inputs(args_text_only, parser), (None, "story.txt"))
+        self.assertEqual(args_text_only.wpm, 130.0)
+
+        args_audio = parser.parse_args(["vo.wav", "--script", "story.txt"])
+        self.assertEqual(self.mod._resolve_cli_inputs(args_audio, parser), ("vo.wav", "story.txt"))
+
+        with mock.patch("sys.stderr"):
+            with self.assertRaises(SystemExit):
+                self.mod._resolve_cli_inputs(parser.parse_args([]), parser)
+            with self.assertRaises(SystemExit):
+                self.mod._resolve_cli_inputs(parser.parse_args(["--text-only", "vo.wav"]), parser)
+            with self.assertRaises(SystemExit):
+                self.mod._resolve_cli_inputs(parser.parse_args(["a.txt", "--script", "b.txt"]), parser)
+
 
 if __name__ == "__main__":
     unittest.main()

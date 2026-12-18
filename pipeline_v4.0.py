@@ -4,16 +4,18 @@ Cinematix Pipeline v4.0
 =======================
 Automated documentary rough-cut generator.
 
-  .mp3/.m4a/.wav/.flac + script.txt
-       -> Whisper (word-level timestamps, the timing oracle)
+  (.mp3/.m4a/.wav/.flac + optional script.txt)  OR  (script.txt only)
+       -> Whisper (word-level timestamps) or Script Reading-Pace Estimator
        -> Director LLM (Ollama: context-aware queries + optional split points)
        -> Pexels / Pixabay / Coverr (candidate stock clips)
        -> LLaVA Vision (Ollama: visual relevance scoring)
-       -> FFmpeg (trim/loop, scale, assemble, mux voiceover)
+       -> FFmpeg (trim/loop, scale, assemble, optional audio mux)
        -> rough_cut.mp4 + timeline.edl + segments.json
 
 Usage:
     python pipeline_v4.0.py voiceover.mp3 --script script.txt
+    python pipeline_v4.0.py --script script.txt
+    python pipeline_v4.0.py script.txt --wpm 150
     python pipeline_v4.0.py voiceover.mp3 --script script.txt --model small
     python pipeline_v4.0.py voiceover.mp3 --no-vision
     python pipeline_v4.0.py voiceover.mp3 --yake-fallback
@@ -25,6 +27,7 @@ import argparse
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -116,6 +119,8 @@ DEFAULT_OUTPUT_DIR = Path("./output")
 
 SEGMENT_MIN_SEC: float = 3.5
 SPLIT_THRESHOLD: float = 6.0
+DEFAULT_TEXT_WPM: float = 150.0
+MAX_SCRIPT_WORDS_PER_CHUNK: int = 24
 
 OLLAMA_HOST: str = _env("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 DIRECTOR_MODEL: str = _env("DIRECTOR_MODEL", "qwen2.5:14b")
@@ -172,7 +177,7 @@ def _run_subprocess(
     cancel_event: Optional[threading.Event] = None,
     timeout: Optional[float] = None,
 ) -> subprocess.CompletedProcess:
-    """Run a subprocess with cooperative cancellation support."""
+    """Run a subprocess with cooperative cancellation support without pipe deadlocks."""
     _check_cancelled(cancel_event)
     proc = subprocess.Popen(
         cmd,
@@ -184,23 +189,24 @@ def _run_subprocess(
     )
     start = time.monotonic()
     while True:
-        ret = proc.poll()
-        if ret is not None:
-            out, err = proc.communicate()
-            return subprocess.CompletedProcess(cmd, ret, out, err)
+        try:
+            out, err = proc.communicate(timeout=0.1)
+            return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+        except subprocess.TimeoutExpired:
+            pass
+
         if cancel_event is not None and cancel_event.is_set():
             proc.terminate()
             try:
-                proc.wait(timeout=3)
+                proc.communicate(timeout=3)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.wait()
+                proc.communicate()
             raise PipelineCancelledError("Pipeline cancelled by user.")
         if timeout is not None and (time.monotonic() - start) > timeout:
             proc.kill()
             proc.communicate()
             raise MediaProcessingError(f"Command timed out after {timeout}s: {' '.join(cmd[:4])}")
-        time.sleep(0.1)
 
 
 def _query_ollama_tags(timeout: float = 3.0) -> tuple[bool, list[str], Optional[str]]:
@@ -353,6 +359,165 @@ def merge_short_segments(
         i += 1
     log(f"  → {len(merged)} segments after merging short pauses", "info")
     return merged
+
+
+# ══════════════════════════════════════════════════════════════
+#  STEP 1B — SCRIPT-ONLY SEGMENTATION  (No audio / silent mode)
+# ══════════════════════════════════════════════════════════════
+
+_SCRIPT_ABBREVIATIONS = {
+    "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "vs",
+    "etc", "eg", "ie", "approx", "vol", "fig", "no",
+}
+_TRAILING_CLOSERS = "\"'”’)]}"
+_CLAUSE_ENDINGS = (",", ";", ":", "—", "–", "-")
+
+
+def _split_long_tokens(tokens: list[str], max_words: int = MAX_SCRIPT_WORDS_PER_CHUNK) -> list[str]:
+    """Split oversized token sequences at clause boundaries or balanced word counts."""
+    if len(tokens) <= max_words:
+        return [" ".join(tokens)]
+
+    chunks: list[str] = []
+    remaining = list(tokens)
+    while len(remaining) > max_words:
+        n_parts = math.ceil(len(remaining) / max_words)
+        target = math.ceil(len(remaining) / n_parts)
+        low = max(4, target // 2)
+        high = min(len(remaining) - 4, max_words)
+
+        split_at: Optional[int] = None
+        best_dist = len(remaining)
+        for idx in range(low, high + 1):
+            stripped = remaining[idx - 1].rstrip(_TRAILING_CLOSERS)
+            if stripped.endswith(_CLAUSE_ENDINGS):
+                dist = abs(idx - target)
+                if dist < best_dist:
+                    best_dist = dist
+                    split_at = idx
+
+        cut = split_at if split_at is not None else target
+        chunks.append(" ".join(remaining[:cut]))
+        remaining = remaining[cut:]
+
+    if remaining:
+        chunks.append(" ".join(remaining))
+    return chunks
+
+
+def _split_script_sentences(script_text: str, max_words: int = MAX_SCRIPT_WORDS_PER_CHUNK) -> list[str]:
+    """Split a plain-text script into sentences/clauses suitable for visual segments."""
+    normalized = script_text.replace("\r\n", "\n").replace("\r", "\n")
+    paragraphs = [ln.strip() for ln in normalized.split("\n") if ln.strip()]
+    raw_chunks: list[str] = []
+
+    for para in paragraphs:
+        tokens = para.split()
+        buf: list[str] = []
+        for tok in tokens:
+            buf.append(tok)
+            core = tok.rstrip(_TRAILING_CLOSERS)
+            if not core or core[-1] not in ".!?":
+                continue
+            stem = core.rstrip(".!?").lower()
+            is_abbrev = stem in _SCRIPT_ABBREVIATIONS or bool(re.fullmatch(r"(?:[a-z]\.)+[a-z]?", core.lower()))
+            if is_abbrev:
+                continue
+            raw_chunks.extend(_split_long_tokens(buf, max_words=max_words))
+            buf = []
+        if buf:
+            raw_chunks.extend(_split_long_tokens(buf, max_words=max_words))
+
+    return raw_chunks
+
+
+def _recompute_segment_timings(segments: list[dict]) -> list[dict]:
+    """Ensure contiguous segment bounds and matching synthetic word timestamps."""
+    cursor = 0.0
+    timed: list[dict] = []
+    for seg in segments:
+        s = seg.copy()
+        dur = round(max(0.1, float(s["duration"])), 3)
+        tokens = [
+            w["word"] if isinstance(w, dict) else str(w)
+            for w in s.get("words", [])
+        ] or s["text"].split()
+
+        start = round(cursor, 3)
+        end = round(start + dur, 3)
+        s["start"] = start
+        s["end"] = end
+        s["duration"] = round(end - start, 3)
+
+        if tokens:
+            word_step = s["duration"] / len(tokens)
+            words = []
+            for j, tok in enumerate(tokens):
+                w_start = round(start + j * word_step, 3)
+                w_end = end if j == len(tokens) - 1 else round(start + (j + 1) * word_step, 3)
+                words.append({"word": tok, "start": w_start, "end": w_end})
+            s["words"] = words
+        else:
+            s["words"] = []
+
+        cursor = end
+        timed.append(s)
+    return timed
+
+
+def script_to_segments(
+    script_text: str,
+    wpm: float = DEFAULT_TEXT_WPM,
+    min_sec: float = SEGMENT_MIN_SEC,
+    log: Callable[[str, str], None] = lambda m, lvl="info": print(m),
+) -> list[dict]:
+    """
+    Convert a .txt script into timed segments using reading-pace estimation (WPM).
+    Produces the same segment/word schema as Whisper so Director splits work identically.
+    """
+    if wpm <= 0:
+        raise ConfigurationError("Reading pace (--wpm) must be greater than 0.")
+    if min_sec <= 0:
+        raise ConfigurationError("Minimum segment duration (--min-segment) must be greater than 0.")
+
+    chunks = _split_script_sentences(script_text)
+    if not chunks:
+        raise ConfigurationError("Script file contains no readable text segments.")
+
+    sec_per_word = 60.0 / wpm
+    raw_segments: list[dict] = []
+    cursor = 0.0
+    for chunk in chunks:
+        tokens = chunk.split()
+        if not tokens:
+            continue
+        dur = round(max(0.1, len(tokens) * sec_per_word), 3)
+        start = round(cursor, 3)
+        end = round(start + dur, 3)
+        raw_segments.append({
+            "text": chunk,
+            "start": start,
+            "end": end,
+            "duration": round(end - start, 3),
+            "words": [{"word": tok, "start": start, "end": end} for tok in tokens],
+        })
+        cursor = end
+
+    if not raw_segments:
+        raise ConfigurationError("Script file contains no readable text segments.")
+
+    log(f"  → {len(raw_segments)} script clauses (~{wpm:.0f} WPM)", "info")
+    merged = merge_short_segments(raw_segments, min_sec=min_sec, log=log)
+
+    # Guarantee even a single-sentence or trailing short segment meets min_sec
+    for seg in merged:
+        if seg["duration"] < min_sec:
+            seg["duration"] = round(min_sec, 3)
+
+    timed = _recompute_segment_timings(merged)
+    total_sec = sum(s["duration"] for s in timed)
+    log(f"  → {len(timed)} timed segments ({total_sec:.1f}s estimated at {wpm:.0f} WPM)", "info")
+    return timed
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1262,12 +1427,15 @@ def _escape_concat_path(path: Path) -> str:
 
 
 def assemble_video(
-    audio_path: str,
+    audio_path: Optional[str],
     clips: list[Path],
     out: Path,
     output_dir: Path,
     cancel_event: Optional[threading.Event] = None,
 ) -> None:
+    if not clips:
+        raise MediaProcessingError("No clips provided to assemble_video.")
+
     concat_txt = output_dir / "concat_list.txt"
     vid = output_dir / "_vid.mp4"
     try:
@@ -1275,22 +1443,32 @@ def assemble_video(
             for p in clips:
                 f.write(f"file '{_escape_concat_path(p)}'\n")
 
-        res1 = _run_subprocess(
-            ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", str(vid)],
-            cancel_event=cancel_event,
-        )
+        concat_cmd = [
+            "ffmpeg", "-y", "-f", "concat", "-safe", "0",
+            "-i", str(concat_txt), "-c", "copy",
+        ]
+        if not audio_path:
+            concat_cmd += ["-an", "-movflags", "+faststart"]
+        concat_cmd.append(str(vid))
+
+        res1 = _run_subprocess(concat_cmd, cancel_event=cancel_event)
         if res1.returncode != 0:
             raise MediaProcessingError(f"FFmpeg concat failed: {res1.stderr.strip()[-500:]}")
 
-        res2 = _run_subprocess(
-            [
-                "ffmpeg", "-y", "-i", str(vid), "-i", audio_path,
-                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", str(out),
-            ],
-            cancel_event=cancel_event,
-        )
-        if res2.returncode != 0:
-            raise MediaProcessingError(f"FFmpeg audio mux failed: {res2.stderr.strip()[-500:]}")
+        if audio_path:
+            res2 = _run_subprocess(
+                [
+                    "ffmpeg", "-y", "-i", str(vid), "-i", audio_path,
+                    "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", str(out),
+                ],
+                cancel_event=cancel_event,
+            )
+            if res2.returncode != 0:
+                raise MediaProcessingError(f"FFmpeg audio mux failed: {res2.stderr.strip()[-500:]}")
+        else:
+            if not vid.exists() or vid.stat().st_size == 0:
+                raise MediaProcessingError("FFmpeg concat produced an empty video file.")
+            vid.replace(out)
     finally:
         vid.unlink(missing_ok=True)
         concat_txt.unlink(missing_ok=True)
@@ -1360,7 +1538,7 @@ def _read_cache_meta(meta_path: Path) -> Optional[dict]:
 # ══════════════════════════════════════════════════════════════
 
 def run_pipeline(
-    audio_path: str,
+    audio_path: Optional[str] = None,
     script_path: Optional[str] = None,
     whisper_model: str = "base",
     language: Optional[str] = "en",
@@ -1369,6 +1547,8 @@ def run_pipeline(
     allow_split: bool = True,
     allow_yake_fallback: bool = False,
     output_dir: Optional[str] = None,
+    wpm: float = DEFAULT_TEXT_WPM,
+    min_segment_sec: float = SEGMENT_MIN_SEC,
     progress_callback: Optional[Callable[[str, str], None]] = None,
     log_callback: Optional[Callable[[str, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
@@ -1402,14 +1582,35 @@ def run_pipeline(
             "FFmpeg/FFprobe not found in PATH. Install FFmpeg (e.g. 'winget install ffmpeg') and restart."
         )
 
-    audio_file = Path(audio_path)
-    if not audio_file.exists() or not audio_file.is_file():
-        raise ConfigurationError(f"Audio file not found: {audio_path}")
+    if wpm <= 0:
+        raise ConfigurationError("Reading pace (--wpm) must be greater than 0.")
+    if min_segment_sec <= 0:
+        raise ConfigurationError("Minimum segment duration (--min-segment) must be greater than 0.")
 
+    audio_file: Optional[Path] = None
+    if audio_path:
+        audio_file = Path(audio_path)
+        if not audio_file.exists() or not audio_file.is_file():
+            raise ConfigurationError(f"Audio file not found: {audio_path}")
+
+    script_file: Optional[Path] = None
+    full_script = ""
     if script_path:
         script_file = Path(script_path)
         if not script_file.exists() or not script_file.is_file():
             raise ConfigurationError(f"Script file not found: {script_path}")
+        try:
+            full_script = script_file.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ConfigurationError(f"Failed to read script file '{script_path}': {exc}") from exc
+
+    if audio_file is None:
+        if script_file is None:
+            raise ConfigurationError(
+                "No audio or script file provided. Pass an audio file or a --script .txt file."
+            )
+        if not full_script.strip():
+            raise ConfigurationError(f"Script file is empty: {script_path}")
 
     has_pexels = not _is_placeholder_key(PEXELS_API_KEY, "YOUR_PEXELS_API_KEY_HERE")
     has_pixabay = not _is_placeholder_key(PIXABAY_API_KEY, "YOUR_PIXABAY_API_KEY_HERE")
@@ -1428,17 +1629,20 @@ def run_pipeline(
     for d in (out_dir, clips_dir, trimmed_dir, frames_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    # ── 1. Transcribe ──────────────────────────────────────────
+    # ── 1. Transcribe or Segment Script ────────────────────────
     _check_cancelled(cancel_event)
-    _progress("transcribe", "\n[1/6] 🎙  Transcribing voiceover (Whisper)...")
-    segments = transcribe_audio(str(audio_file), whisper_model, use_gpu, language=language, log=_log)
-    segments = merge_short_segments(segments, log=_log)
+    if audio_file is not None:
+        _progress("transcribe", "\n[1/6] 🎙  Transcribing voiceover (Whisper)...")
+        segments = transcribe_audio(str(audio_file), whisper_model, use_gpu, language=language, log=_log)
+        segments = merge_short_segments(segments, min_sec=min_segment_sec, log=_log)
+    else:
+        _progress("transcribe", "\n[1/6] 📝  Segmenting script (text-only mode, silent video)...")
+        segments = script_to_segments(full_script, wpm=wpm, min_sec=min_segment_sec, log=_log)
 
     # ── 2. Director ────────────────────────────────────────────
     _check_cancelled(cancel_event)
     _progress("director", "\n[2/6] 🎬  Director — building visual brief...")
-    if script_path:
-        full_script = Path(script_path).read_text(encoding="utf-8")
+    if script_file is not None:
         _log(f"  Script: {script_path} ({len(full_script)} chars)", "info")
     else:
         full_script = " ".join(s["text"] for s in segments)
@@ -1564,8 +1768,15 @@ def run_pipeline(
     _check_cancelled(cancel_event)
     _progress("assemble", "\n[4/6] 🎬  Assembling rough cut...")
     out_vid = out_dir / "rough_cut.mp4"
-    assemble_video(str(audio_file), clip_seq, out_vid, output_dir=out_dir, cancel_event=cancel_event)
-    _log(f"  ✅  rough_cut.mp4  ({out_vid.stat().st_size // (1024 * 1024)} MB)", "ok")
+    assemble_video(
+        str(audio_file) if audio_file is not None else None,
+        clip_seq,
+        out_vid,
+        output_dir=out_dir,
+        cancel_event=cancel_event,
+    )
+    mode_note = "silent" if audio_file is None else "with audio"
+    _log(f"  ✅  rough_cut.mp4  ({out_vid.stat().st_size // (1024 * 1024)} MB, {mode_note})", "ok")
 
     # ── 5. EDL ─────────────────────────────────────────────────
     _check_cancelled(cancel_event)
@@ -1591,6 +1802,7 @@ def run_pipeline(
 
     _progress("done", f"done:{hits}/{len(segments)}:{out_dir.resolve()}")
     return {
+        "mode": "audio" if audio_file is not None else "text_only",
         "total_min": total_min,
         "segments": len(segments),
         "hits": hits,
@@ -1606,10 +1818,36 @@ def run_pipeline(
 #  CLI
 # ══════════════════════════════════════════════════════════════
 
-if __name__ == "__main__":
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Cinematix v4.0 — Director-driven documentary pipeline")
-    ap.add_argument("audio", help="Voiceover file (.mp3 .m4a .wav .flac)")
-    ap.add_argument("--script", help="Full typed script .txt (recommended)", default=None)
+    ap.add_argument(
+        "input_file",
+        nargs="?",
+        default=None,
+        help="Voiceover file (.mp3 .m4a .wav .flac) or script (.txt for silent text-only mode)",
+    )
+    ap.add_argument(
+        "--script",
+        help="Full typed script .txt (recommended with audio, or standalone without audio)",
+        default=None,
+    )
+    ap.add_argument(
+        "--text-only",
+        action="store_true",
+        help="Generate a silent video using only a .txt script (no audio/Whisper required)",
+    )
+    ap.add_argument(
+        "--wpm",
+        type=float,
+        default=DEFAULT_TEXT_WPM,
+        help=f"Reading pace in words/minute for text-only timing (default: {int(DEFAULT_TEXT_WPM)})",
+    )
+    ap.add_argument(
+        "--min-segment",
+        type=float,
+        default=SEGMENT_MIN_SEC,
+        help=f"Minimum segment duration in seconds (default: {SEGMENT_MIN_SEC})",
+    )
     ap.add_argument(
         "--model",
         default="base",
@@ -1626,12 +1864,43 @@ if __name__ == "__main__":
         action="store_true",
         help="Allow YAKE keyword extraction if Ollama/Director is unavailable",
     )
+    return ap
+
+
+def _resolve_cli_inputs(args: argparse.Namespace, parser: argparse.ArgumentParser) -> tuple[Optional[str], Optional[str]]:
+    """Resolve (audio_path, script_path) from CLI arguments cleanly."""
+    input_file: Optional[str] = args.input_file
+    script_arg: Optional[str] = args.script
+
+    if input_file and Path(input_file).suffix.lower() == ".txt":
+        if script_arg and Path(script_arg).resolve() != Path(input_file).resolve():
+            parser.error("Provide either a positional .txt script or --script, not two different script files.")
+        return None, input_file
+
+    if args.text_only:
+        if input_file:
+            parser.error("--text-only cannot be combined with an audio input file; pass a .txt script only.")
+        if not script_arg:
+            parser.error("--text-only requires --script <file.txt> (or a positional .txt file).")
+        return None, script_arg
+
+    if input_file is None:
+        if script_arg:
+            return None, script_arg
+        parser.error("Provide an audio file or --script <file.txt>.")
+
+    return input_file, script_arg
+
+
+if __name__ == "__main__":
+    ap = build_arg_parser()
     args = ap.parse_args()
+    cli_audio, cli_script = _resolve_cli_inputs(args, ap)
 
     try:
         run_pipeline(
-            audio_path=args.audio,
-            script_path=args.script,
+            audio_path=cli_audio,
+            script_path=cli_script,
             whisper_model=args.model,
             language=args.language,
             use_gpu=not args.no_gpu,
@@ -1639,6 +1908,8 @@ if __name__ == "__main__":
             allow_split=not args.no_split,
             allow_yake_fallback=args.yake_fallback,
             output_dir=args.output,
+            wpm=args.wpm,
+            min_segment_sec=args.min_segment,
         )
     except PipelineCancelledError:
         print("\n⚠ Cancelled.")
